@@ -29,6 +29,64 @@ describe("openai oauth server", () => {
 		vi.restoreAllMocks()
 	})
 
+	test.each([
+		200, 429,
+	])("forwards Decisions with OAuth and returns HTTP %i", async (status) => {
+		const authFilePath = await createAuthFile()
+		const body = JSON.stringify({
+			model: "gpt-6-luna",
+			input: "Refund please",
+			questions: [
+				{
+					type: "predicate",
+					name: "refund",
+					instructions: "Refund requested?",
+				},
+			],
+		})
+		const result =
+			status === 200
+				? {
+						answers: [{ name: "refund", probability: 1 }],
+						usage: { input_tokens: 42 },
+					}
+				: { error: { code: "rate_limit_exceeded" } }
+		const fetch = vi.fn(
+			async (_input: RequestInfo | URL, _init?: RequestInit) =>
+				Response.json(result, { status }),
+		)
+		const handler = createOpenAIOAuthFetchHandler({
+			authFilePath,
+			ensureFresh: false,
+			fetch,
+		})
+		const response = await handler(
+			new Request("http://localhost/v1/decisions", {
+				method: "POST",
+				headers: {
+					Authorization: "Bearer placeholder",
+					"Content-Type": "application/json",
+				},
+				body,
+			}),
+		)
+		expect(fetch).toHaveBeenCalledTimes(1)
+		expect(fetch).toHaveBeenCalledWith(
+			"https://api.openai.com/v1/decisions",
+			expect.objectContaining({
+				method: "POST",
+				headers: {
+					Authorization: "Bearer access-token",
+					"Content-Type": "application/json",
+				},
+				body,
+				redirect: "error",
+			}),
+		)
+		expect(response.status).toBe(status)
+		await expect(response.json()).resolves.toEqual(result)
+	})
+
 	test("lists configured models", async () => {
 		const handler = createOpenAIOAuthFetchHandler({
 			models: ["gpt-5.2", "gpt-5.1-codex"],

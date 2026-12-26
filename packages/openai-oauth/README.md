@@ -4,6 +4,8 @@
 
 Turn your ChatGPT account into an OpenAI-compatible local API.
 
+**Additional charges may apply to `POST /v1/decisions`.** This route sends your ChatGPT OAuth token directly to the [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions). Your subscription may not cover these requests.
+
 ```bash
 > npx openai-oauth
 

@@ -928,6 +928,8 @@ const createCodexOAuthFetch = (
 ): FetchFunction => {
 	const fetch = pickFetch(settings.fetch)
 	const baseURL = resolveBaseURL(settings.baseURL)
+	const decisionsPath = new URL(resolveTargetUrl("/decisions", baseURL))
+		.pathname
 	const responsesState =
 		settings.responsesState === false
 			? undefined
@@ -947,6 +949,22 @@ const createCodexOAuthFetch = (
 		const targetUrl = resolveTargetUrl(request.url, baseURL)
 		const target = new URL(targetUrl)
 		const auth = await resolveAuth(settings.auth)
+		if (
+			request.method?.toUpperCase() === "POST" &&
+			target.pathname === decisionsPath
+		) {
+			// Decisions uses the Platform API. Keep Codex and caller credentials out.
+			return fetch(`https://api.openai.com/v1/decisions${target.search}`, {
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${auth.accessToken}`,
+					"Content-Type": "application/json",
+				},
+				body: request.body,
+				signal: request.signal ?? undefined,
+				redirect: "error",
+			})
+		}
 		if (
 			(request.method ?? "GET").toUpperCase() === "GET" &&
 			target.pathname.endsWith("/models") &&

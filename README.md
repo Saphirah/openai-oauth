@@ -145,6 +145,7 @@ For more information on each of the packages, refer to package-specific `README.
 
 - Working Endpoints:
   - `/v1/responses`
+  - [`/v1/decisions`](#decisions-api) (additional charges may apply)
   - `/v1/chat/completions`
   - `/v1/files`
   - `/v1/audio/transcriptions`
@@ -438,6 +439,27 @@ const client = new OpenAI({
 	fetch: transport.fetch,
 });
 ```
+
+## Decisions API
+
+> [!WARNING]
+> **Additional charges may apply.** Decisions requests use your existing ChatGPT OAuth token directly at `https://api.openai.com/v1/decisions`. A successful OAuth request does not guarantee that your subscription covers it. Requests may consume API credits or incur separate charges. Check [Decisions pricing](https://developers.openai.com/api/docs/guides/decisions#pricing-and-availability) before use.
+
+Send a predicate, choice, or score question through the local proxy:
+
+```bash
+curl http://127.0.0.1:10531/v1/decisions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "gpt-6-luna",
+    "input": "Please refund the duplicate charge.",
+    "questions": [
+      {"type": "predicate", "name": "refund", "instructions": "Does the customer request a refund?"}
+    ]
+  }'
+```
+
+In TypeScript, pass the same JSON payload to `transport.request("/decisions", { method: "POST", body: JSON.stringify(payload) })` using the transport above. The response includes the original `answers` and `usage` fields. OAuth access to this endpoint may change.
 
 ## Image Generation
 

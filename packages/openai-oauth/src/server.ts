@@ -38,6 +38,7 @@ import { CodexRealtimeSideband } from "./realtime-sideband.js"
 import { RealtimeToolDispatcher } from "./realtime-tool-dispatcher.js"
 import { handleResponsesRequest } from "./responses.js"
 import {
+	copyUpstreamResponse,
 	DEFAULT_HOST,
 	DEFAULT_PORT,
 	resolveAddress,
@@ -187,6 +188,15 @@ const handleRoutes = async (
 			fileStore,
 			decodeURIComponent(fileMatch[1]),
 		)
+	}
+
+	if (request.method === "POST" && url.pathname === "/v1/decisions") {
+		const upstream = await client.request("/decisions", {
+			method: "POST",
+			body: await request.text(),
+			signal: request.signal,
+		})
+		return copyUpstreamResponse(upstream)
 	}
 
 	if (request.method === "POST" && url.pathname === "/v1/responses") {
