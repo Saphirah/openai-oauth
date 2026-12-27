@@ -367,23 +367,29 @@ export const startOpenAIOAuthServer = async (
 	})
 
 	const address = resolveAddress(server.address() as AddressInfo, host)
+	let closing: Promise<void> | undefined
 	return {
 		server,
 		host: address.host,
 		port: address.port,
 		url: `http://${address.host}:${address.port}/v1`,
 		models,
-		close: () =>
-			new Promise<void>((resolve, reject) => {
-				sideband.close()
-				server.close((error) => {
-					if (error) {
-						reject(error)
-						return
-					}
-
-					resolve()
+		close: () => {
+			if (closing) return closing
+			closing = (async () => {
+				const serverClosed = new Promise<void>((resolve, reject) => {
+					server.close((error) => {
+						if (error) {
+							reject(error)
+							return
+						}
+						resolve()
+					})
 				})
-			}),
+				await sideband.close()
+				await serverClosed
+			})()
+			return closing
+		},
 	}
 }

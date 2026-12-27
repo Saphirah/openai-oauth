@@ -41,6 +41,10 @@ describe("Codex Frameless sideband relay", () => {
 
 		let handshake: Record<string, string | undefined> | undefined
 		let relayed: unknown
+		let resolveSessionClosed: ((value: unknown) => void) | undefined
+		const sessionClosed = new Promise<unknown>((resolve) => {
+			resolveSessionClosed = resolve
+		})
 		const upstreamConnected = new Promise<void>((resolve) => {
 			upstreamWs.once("connection", (socket, request) => {
 				handshake = {
@@ -54,14 +58,21 @@ describe("Codex Frameless sideband relay", () => {
 						| undefined,
 					thread: request.headers["thread-id"] as string | undefined,
 				}
-				socket.once("message", (data) => {
-					relayed = JSON.parse(data.toString())
-					socket.send(
-						JSON.stringify({
-							type: "output_transcript.added",
-							item: { text: "Ready" },
-						}),
-					)
+				socket.on("message", (data) => {
+					const event = JSON.parse(data.toString())
+					if (event.type === "session.close") {
+						resolveSessionClosed?.(event)
+						return
+					}
+					relayed = event
+					if (event.type === "session.context.append") {
+						socket.send(
+							JSON.stringify({
+								type: "output_transcript.added",
+								item: { text: "Ready" },
+							}),
+						)
+					}
 				})
 				resolve()
 			})
@@ -140,7 +151,12 @@ describe("Codex Frameless sideband relay", () => {
 				type: "output_transcript.added",
 				item: { text: "Ready" },
 			})
-			browser.close()
+			await oauth.close()
+			expect(await sessionClosed).toEqual({ type: "session.close" })
+			if (browser.readyState !== WebSocket.CLOSED) {
+				await new Promise<void>((resolve) => browser.once("close", resolve))
+			}
+			expect(browser.readyState).toBe(WebSocket.CLOSED)
 		} finally {
 			await oauth.close()
 			await new Promise<void>((resolve) =>

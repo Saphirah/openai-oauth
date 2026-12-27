@@ -70,6 +70,9 @@ export type ConnectCodexRealtimeOptions = CodexFramelessSessionConfig & {
 	) => void | Promise<void>
 	onTrack?: (event: unknown) => void
 	onEvent?: (event: CodexFramelessEvent) => void
+	onClose?: (
+		reason: "requested" | "aborted" | "transport_closed" | "error",
+	) => void
 	onConnectionStateChange?: (state: string) => void
 	webSocket?: (url: string) => CodexRealtimeWebSocket
 }
@@ -185,6 +188,9 @@ const waitForDataChannel = (
 		channel.addEventListener("error", () =>
 			reject(new Error("Realtime data channel failed to open.")),
 		)
+		channel.addEventListener("close", () =>
+			reject(new Error("Realtime data channel closed before opening.")),
+		)
 	})
 }
 
@@ -197,6 +203,7 @@ export const connectCodexRealtime = async (
 	let sideband: CodexRealtimeWebSocket | undefined
 	let sidebandReady = false
 	let closed = false
+	type CloseReason = Parameters<NonNullable<typeof options.onClose>>[0]
 
 	const dispatch = (serialized: string) => {
 		if (sideband && !sidebandReady) {
@@ -213,6 +220,26 @@ export const connectCodexRealtime = async (
 		if (isOpen) target.send(serialized)
 		else if (isConnecting) pending.push(serialized)
 		else throw new Error("Realtime control channel is not open.")
+	}
+	const finish = (reason: CloseReason, graceful: boolean) => {
+		if (closed) return
+		closed = true
+		if (graceful) {
+			const target = sideband ?? dataChannel
+			const isOpen = sideband
+				? target.readyState === 1
+				: target.readyState === "open"
+			if (isOpen) {
+				try {
+					target.send(JSON.stringify({ type: "session.close" }))
+				} catch {}
+			}
+		}
+		pending.length = 0
+		sideband?.close(1000, "Session closed")
+		dataChannel.close()
+		peer.close()
+		options.onClose?.(reason)
 	}
 	const receive = (message: unknown) => {
 		const text = messageText(message)
@@ -238,17 +265,22 @@ export const connectCodexRealtime = async (
 		if (sideband) return
 		for (const payload of pending.splice(0)) dataChannel.send(payload)
 	})
+	dataChannel.addEventListener("close", () => finish("transport_closed", false))
+	dataChannel.addEventListener("error", () => finish("error", false))
 	peer.addEventListener("track", (event) => options.onTrack?.(event))
-	peer.addEventListener("connectionstatechange", () =>
-		options.onConnectionStateChange?.(peer.connectionState ?? "unknown"),
-	)
-	options.signal?.addEventListener(
-		"abort",
-		() => {
-			if (!closed) peer.close()
-		},
-		{ once: true },
-	)
+	peer.addEventListener("connectionstatechange", () => {
+		const state = peer.connectionState ?? "unknown"
+		options.onConnectionStateChange?.(state)
+		if (state === "failed") finish("error", false)
+		else if (state === "closed") finish("transport_closed", false)
+	})
+	options.signal?.addEventListener("abort", () => finish("aborted", true), {
+		once: true,
+	})
+	if (options.signal?.aborted) {
+		finish("aborted", true)
+		throw options.signal.reason ?? new Error("Realtime connection was aborted.")
+	}
 
 	try {
 		await options.preparePeer?.(peer)
@@ -279,15 +311,21 @@ export const connectCodexRealtime = async (
 							for (const payload of pending.splice(0)) sideband?.send(payload)
 							resolve()
 						} else if (event.type === SIDEBAND_ERROR_EVENT) {
+							finish("error", false)
 							reject(
 								new Error(String(event.message ?? "Realtime sideband failed.")),
 							)
 						}
 					} catch {}
 				})
-				sideband?.addEventListener("error", () =>
-					reject(new Error("Realtime sideband failed to open.")),
-				)
+				sideband?.addEventListener("error", () => {
+					finish("error", false)
+					reject(new Error("Realtime sideband failed to open."))
+				})
+				sideband?.addEventListener("close", () => {
+					finish("transport_closed", false)
+					reject(new Error("Realtime sideband closed before it was ready."))
+				})
 			})
 		} else {
 			ready = waitForDataChannel(dataChannel)
@@ -295,16 +333,7 @@ export const connectCodexRealtime = async (
 
 		const send = (event: CodexFramelessOutboundEvent) =>
 			dispatch(JSON.stringify(event))
-		const close = () => {
-			if (closed) return
-			closed = true
-			try {
-				dispatch(JSON.stringify({ type: "session.close" }))
-			} catch {}
-			sideband?.close(1000, "Session closed")
-			dataChannel.close()
-			peer.close()
-		}
+		const close = () => finish("requested", true)
 		return {
 			peerConnection: peer,
 			dataChannel,
@@ -329,8 +358,7 @@ export const connectCodexRealtime = async (
 			close,
 		}
 	} catch (error) {
-		dataChannel.close()
-		peer.close()
+		finish(options.signal?.aborted ? "aborted" : "error", true)
 		throw error
 	}
 }
@@ -351,25 +379,6 @@ export const connectCodexRealtimeBrowser = async (
 		audioElement.autoplay = true
 		audioElement.srcObject = remoteStream
 	}
-	const connection = await connectCodexRealtime({
-		...options,
-		peerConnection: peer,
-		preparePeer: () => {
-			for (const track of inputStream.getAudioTracks()) {
-				peer.addTrack(track, inputStream)
-			}
-		},
-		onTrack: (value) => {
-			const event = value as RTCTrackEvent
-			if (
-				!remoteStream.getTracks().some((track) => track.id === event.track.id)
-			) {
-				remoteStream.addTrack(event.track)
-			}
-			options.onRemoteStream?.(remoteStream)
-			if (audioElement) void audioElement.play()
-		},
-	})
 	let cleaned = false
 	const cleanup = () => {
 		if (cleaned) return
@@ -377,7 +386,41 @@ export const connectCodexRealtimeBrowser = async (
 		if (options.stopInputTracksOnClose ?? ownsInputStream) {
 			for (const track of inputStream.getTracks()) track.stop()
 		}
-		if (audioElement) audioElement.srcObject = null
+		for (const track of remoteStream.getTracks()) track.stop()
+		if (audioElement) {
+			audioElement.pause()
+			audioElement.srcObject = null
+		}
+	}
+	let connection: CodexRealtimeConnection
+	try {
+		connection = await connectCodexRealtime({
+			...options,
+			peerConnection: peer,
+			preparePeer: () => {
+				for (const track of inputStream.getAudioTracks()) {
+					peer.addTrack(track, inputStream)
+				}
+			},
+			onTrack: (value) => {
+				const event = value as RTCTrackEvent
+				if (
+					!remoteStream.getTracks().some((track) => track.id === event.track.id)
+				) {
+					remoteStream.addTrack(event.track)
+				}
+				options.onRemoteStream?.(remoteStream)
+				if (audioElement) void audioElement.play()
+			},
+			onClose: (reason) => {
+				cleanup()
+				options.onClose?.(reason)
+			},
+		})
+	} catch (error) {
+		cleanup()
+		peer.close()
+		throw error
 	}
 	const baseClose = connection.close
 	return {

@@ -28,10 +28,12 @@ class FakeDataChannel
 {
 	readyState = "connecting"
 	readonly sent: string[] = []
+	closeCalls = 0
 	send(data: string): void {
 		this.sent.push(data)
 	}
 	close(): void {
+		this.closeCalls += 1
 		this.readyState = "closed"
 	}
 }
@@ -41,6 +43,7 @@ class FakePeer extends EventTargetFake implements CodexRealtimePeerConnection {
 	connectionState = "new"
 	readonly channel = new FakeDataChannel()
 	readonly remoteDescriptions: unknown[] = []
+	closeCalls = 0
 	createDataChannel(): CodexRealtimeDataChannel {
 		return this.channel
 	}
@@ -57,6 +60,7 @@ class FakePeer extends EventTargetFake implements CodexRealtimePeerConnection {
 		return undefined
 	}
 	close(): void {
+		this.closeCalls += 1
 		this.connectionState = "closed"
 	}
 }
@@ -64,10 +68,12 @@ class FakePeer extends EventTargetFake implements CodexRealtimePeerConnection {
 class FakeWebSocket extends EventTargetFake implements CodexRealtimeWebSocket {
 	readyState = 0
 	readonly sent: string[] = []
+	closeCalls: Array<{ code?: number; reason?: string }> = []
 	send(data: string): void {
 		this.sent.push(data)
 	}
-	close(): void {
+	close(code?: number, reason?: string): void {
+		this.closeCalls.push({ code, reason })
 		this.readyState = 3
 	}
 	open(): void {
@@ -76,6 +82,10 @@ class FakeWebSocket extends EventTargetFake implements CodexRealtimeWebSocket {
 	}
 	message(value: unknown): void {
 		this.emit("message", { data: JSON.stringify(value) })
+	}
+	remoteClose(): void {
+		this.readyState = 3
+		this.emit("close")
 	}
 }
 
@@ -105,6 +115,7 @@ describe("Codex realtime WebRTC orchestration", () => {
 		const peer = new FakePeer()
 		const sideband = new FakeWebSocket()
 		const events: unknown[] = []
+		const closeReasons: string[] = []
 		const connection = await connectCodexRealtime({
 			peerConnection: peer,
 			endpoint: "http://127.0.0.1:10531/v1/realtime/calls",
@@ -123,6 +134,7 @@ describe("Codex realtime WebRTC orchestration", () => {
 			},
 			webSocket: () => sideband,
 			onEvent: (event) => events.push(event),
+			onClose: (reason) => closeReasons.push(reason),
 		})
 
 		sideband.open()
@@ -153,5 +165,85 @@ describe("Codex realtime WebRTC orchestration", () => {
 			{ type: "answer", sdp: "answer-sdp" },
 		])
 		connection.close()
+		expect(sideband.sent.map((value) => JSON.parse(value))).toContainEqual({
+			type: "session.close",
+		})
+		expect(sideband.closeCalls).toEqual([
+			{ code: 1000, reason: "Session closed" },
+		])
+		expect(peer.channel.readyState).toBe("closed")
+		expect(peer.connectionState).toBe("closed")
+		expect(closeReasons).toEqual(["requested"])
+
+		connection.close()
+		expect(sideband.closeCalls).toHaveLength(1)
+	})
+
+	test("uses the same graceful close path when the connection is aborted", async () => {
+		const peer = new FakePeer()
+		const sideband = new FakeWebSocket()
+		const controller = new AbortController()
+		const closeReasons: string[] = []
+		const connection = await connectCodexRealtime({
+			peerConnection: peer,
+			signal: controller.signal,
+			fetch: async () =>
+				new Response("answer-sdp", {
+					status: 201,
+					headers: {
+						location: "/v1/live/rtc_abort",
+						"x-openai-oauth-realtime-sideband": "/v1/realtime/sideband/token",
+					},
+				}),
+			webSocket: () => sideband,
+			onClose: (reason) => closeReasons.push(reason),
+		})
+		sideband.open()
+		sideband.message({
+			type: "openai_oauth.sideband.connected",
+			call_id: "rtc_abort",
+		})
+		await connection.ready
+
+		controller.abort()
+
+		expect(sideband.sent.map((value) => JSON.parse(value))).toContainEqual({
+			type: "session.close",
+		})
+		expect(sideband.readyState).toBe(3)
+		expect(peer.channel.readyState).toBe("closed")
+		expect(peer.connectionState).toBe("closed")
+		expect(closeReasons).toEqual(["aborted"])
+	})
+
+	test("cleans up every local transport after an unexpected sideband close", async () => {
+		const peer = new FakePeer()
+		const sideband = new FakeWebSocket()
+		const closeReasons: string[] = []
+		const connection = await connectCodexRealtime({
+			peerConnection: peer,
+			fetch: async () =>
+				new Response("answer-sdp", {
+					status: 201,
+					headers: {
+						location: "/v1/live/rtc_closed",
+						"x-openai-oauth-realtime-sideband": "/v1/realtime/sideband/token",
+					},
+				}),
+			webSocket: () => sideband,
+			onClose: (reason) => closeReasons.push(reason),
+		})
+		sideband.open()
+		sideband.message({
+			type: "openai_oauth.sideband.connected",
+			call_id: "rtc_closed",
+		})
+		await connection.ready
+
+		sideband.remoteClose()
+
+		expect(peer.channel.readyState).toBe("closed")
+		expect(peer.connectionState).toBe("closed")
+		expect(closeReasons).toEqual(["transport_closed"])
 	})
 })

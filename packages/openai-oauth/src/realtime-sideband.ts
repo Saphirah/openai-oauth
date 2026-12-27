@@ -26,6 +26,10 @@ type Registration = {
 	expiresAt: number
 }
 
+type ActiveRelay = {
+	close(): Promise<void>
+}
+
 export type CodexRealtimeSidebandOptions = {
 	getSession: () => Promise<OpenAIOAuthSession | null>
 	codexVersion?: string
@@ -57,6 +61,8 @@ const localStatus = (browser: WebSocket, value: Record<string, unknown>) => {
 export class CodexRealtimeSideband {
 	private readonly registrations = new Map<string, Registration>()
 	private readonly server = new WebSocketServer({ noServer: true })
+	private readonly activeRelays = new Set<ActiveRelay>()
+	private closing?: Promise<void>
 
 	constructor(private readonly options: CodexRealtimeSidebandOptions) {}
 
@@ -105,10 +111,29 @@ export class CodexRealtimeSideband {
 		return true
 	}
 
-	close(): void {
-		this.registrations.clear()
-		for (const client of this.server.clients) client.terminate()
-		this.server.close()
+	close(): Promise<void> {
+		if (this.closing) return this.closing
+		this.closing = (async () => {
+			this.registrations.clear()
+			await Promise.allSettled(
+				[...this.activeRelays].map((relay) => relay.close()),
+			)
+			await new Promise<void>((resolve, reject) => {
+				this.server.close((error) => {
+					if (
+						error &&
+						(error as NodeJS.ErrnoException).code !==
+							"WS_ERR_SERVER_NOT_RUNNING" &&
+						!/server is not running/i.test(error.message)
+					) {
+						reject(error)
+						return
+					}
+					resolve()
+				})
+			})
+		})()
+		return this.closing
 	}
 
 	private async run(
@@ -120,8 +145,63 @@ export class CodexRealtimeSideband {
 		let everConnected = false
 		let rapidFailures = 0
 		let latestClientInput = ""
+		let sessionCloseForwarded = false
+		let upstreamClosing: Promise<void> | undefined
 		const pending: Array<{ data: RawData; binary: boolean }> = []
 		const handledHandoffs = new Set<string>()
+		const closeUpstream = (graceful: boolean): Promise<void> => {
+			if (upstreamClosing) return upstreamClosing
+			const socket = upstream
+			if (!socket) return Promise.resolve()
+			upstreamClosing = (async () => {
+				if (socket.readyState === WebSocket.OPEN) {
+					if (graceful && !sessionCloseForwarded) {
+						await new Promise<void>((resolve) => {
+							const timeout = setTimeout(resolve, 1_000)
+							timeout.unref?.()
+							socket.send(JSON.stringify({ type: "session.close" }), () => {
+								clearTimeout(timeout)
+								resolve()
+							})
+						})
+						sessionCloseForwarded = true
+					}
+					socket.close(1000, "Session closed")
+				} else if (socket.readyState === WebSocket.CONNECTING) {
+					socket.terminate()
+				}
+			})()
+			return upstreamClosing
+		}
+		const closeBrowser = (code: number, reason: string): Promise<void> =>
+			new Promise((resolve) => {
+				if (browser.readyState === WebSocket.CLOSED) {
+					resolve()
+					return
+				}
+				const timeout = setTimeout(() => {
+					browser.terminate()
+					resolve()
+				}, 1_000)
+				timeout.unref?.()
+				browser.once("close", () => {
+					clearTimeout(timeout)
+					resolve()
+				})
+				if (browser.readyState === WebSocket.OPEN) {
+					browser.close(code, reason)
+				} else if (browser.readyState === WebSocket.CONNECTING) {
+					browser.terminate()
+				}
+			})
+		const relay: ActiveRelay = {
+			close: async () => {
+				browserClosed = true
+				await closeUpstream(true)
+				await closeBrowser(1001, "Server shutting down")
+			},
+		}
+		this.activeRelays.add(relay)
 		const sendUpstream = (data: string) => {
 			if (upstream?.readyState === WebSocket.OPEN) upstream.send(data)
 			else pending.push({ data: Buffer.from(data), binary: false })
@@ -179,155 +259,160 @@ export class CodexRealtimeSideband {
 				})
 		}
 
-		browser.on("message", (data, binary) => {
-			if (!binary) {
-				try {
-					const event = JSON.parse(data.toString())
-					if (
-						event?.type === "session.context.append" &&
-						Array.isArray(event.content)
-					) {
-						latestClientInput = event.content
-							.filter(
-								(item: unknown) =>
-									typeof item === "object" &&
-									item !== null &&
-									"type" in item &&
-									item.type === "input_text" &&
-									"text" in item &&
-									typeof item.text === "string",
-							)
-							.map((item: { text: string }) => item.text)
-							.join("")
-					}
-				} catch {}
-			}
-			if (upstream?.readyState === WebSocket.OPEN) {
-				upstream.send(data, { binary })
-			} else {
-				pending.push({ data, binary })
-			}
-		})
-		browser.on("close", () => {
-			browserClosed = true
-			if (upstream?.readyState === WebSocket.OPEN) upstream.close(1000)
-			else if (upstream?.readyState === WebSocket.CONNECTING)
-				upstream.terminate()
-		})
-
-		while (!browserClosed) {
-			let auth: OpenAIOAuthSession | null
-			try {
-				auth = await this.options.getSession()
-			} catch {
-				auth = null
-			}
-			if (!auth) {
-				localStatus(browser, {
-					type: SIDEBAND_ERROR_EVENT,
-					message: "OpenAI OAuth session not found.",
-				})
-				browser.close(1011, "OAuth session not found")
-				return
-			}
-
-			const headers: Record<string, string> = {
-				Authorization: `Bearer ${auth.accessToken}`,
-				"chatgpt-account-id": auth.accountId,
-				"openai-alpha": "quicksilver=v2",
-				"x-session-id": registration.sessionId,
-				originator: "codex_cli_rs",
-				"user-agent": `codex_cli_rs/${this.options.codexVersion ?? "0.0.0"}`,
-			}
-			if (registration.attestationHeader) {
-				headers["x-oai-attestation"] = registration.attestationHeader
-			}
-			const base = (this.options.baseURL ?? DEFAULT_SIDEBAND_BASE_URL).replace(
-				/\/$/,
-				"",
-			)
-			const outcome = await new Promise<
-				| { kind: "closed"; code: number; reason: string; connected: boolean }
-				| { kind: "http"; status: number }
-				| { kind: "error" }
-			>((resolve) => {
-				let connected = false
-				let settled = false
-				upstream = new WebSocket(
-					`${base}/${encodeURIComponent(registration.callId)}`,
-					{ headers },
-				)
-				upstream.once("open", () => {
-					connected = true
-					everConnected = true
-					rapidFailures = 0
-					localStatus(browser, {
-						type: SIDEBAND_CONNECTED_EVENT,
-						call_id: registration.callId,
-					})
-					for (const item of pending.splice(0)) {
-						upstream?.send(item.data, { binary: item.binary })
-					}
-				})
-				upstream.on("message", (data, binary) => {
-					if (browser.readyState === WebSocket.OPEN)
-						browser.send(data, { binary })
-					handleToolHandoff(data, binary)
-				})
-				upstream.once("unexpected-response", (_request, response) => {
-					settled = true
-					upstream?.terminate()
-					resolve({ kind: "http", status: response.statusCode ?? 0 })
-				})
-				upstream.once("error", () => {
-					if (!settled) {
-						settled = true
-						resolve({ kind: "error" })
-					}
-				})
-				upstream.once("close", (code, reason) => {
-					if (!settled) {
-						settled = true
-						resolve({
-							kind: "closed",
-							code,
-							reason: reason.toString(),
-							connected,
-						})
-					}
-				})
+		try {
+			browser.on("message", (data, binary) => {
+				if (!binary) {
+					try {
+						const event = JSON.parse(data.toString())
+						if (event?.type === "session.close") sessionCloseForwarded = true
+						if (
+							event?.type === "session.context.append" &&
+							Array.isArray(event.content)
+						) {
+							latestClientInput = event.content
+								.filter(
+									(item: unknown) =>
+										typeof item === "object" &&
+										item !== null &&
+										"type" in item &&
+										item.type === "input_text" &&
+										"text" in item &&
+										typeof item.text === "string",
+								)
+								.map((item: { text: string }) => item.text)
+								.join("")
+						}
+					} catch {}
+				}
+				if (upstream?.readyState === WebSocket.OPEN) {
+					upstream.send(data, { binary })
+				} else {
+					pending.push({ data, binary })
+				}
 			})
-			upstream = undefined
-			if (browserClosed) return
-			if (
-				outcome.kind === "http" &&
-				(outcome.status === 404 || outcome.status === 410)
-			) {
-				localStatus(browser, {
-					type: SIDEBAND_ERROR_EVENT,
-					message: `Realtime sideband session ended (${outcome.status}).`,
+			browser.on("close", () => {
+				browserClosed = true
+				void closeUpstream(true)
+			})
+
+			while (!browserClosed) {
+				let auth: OpenAIOAuthSession | null
+				try {
+					auth = await this.options.getSession()
+				} catch {
+					auth = null
+				}
+				if (browserClosed) return
+				if (!auth) {
+					localStatus(browser, {
+						type: SIDEBAND_ERROR_EVENT,
+						message: "OpenAI OAuth session not found.",
+					})
+					browser.close(1011, "OAuth session not found")
+					return
+				}
+
+				const headers: Record<string, string> = {
+					Authorization: `Bearer ${auth.accessToken}`,
+					"chatgpt-account-id": auth.accountId,
+					"openai-alpha": "quicksilver=v2",
+					"x-session-id": registration.sessionId,
+					originator: "codex_cli_rs",
+					"user-agent": `codex_cli_rs/${this.options.codexVersion ?? "0.0.0"}`,
+				}
+				if (registration.attestationHeader) {
+					headers["x-oai-attestation"] = registration.attestationHeader
+				}
+				const base = (
+					this.options.baseURL ?? DEFAULT_SIDEBAND_BASE_URL
+				).replace(/\/$/, "")
+				const outcome = await new Promise<
+					| { kind: "closed"; code: number; reason: string; connected: boolean }
+					| { kind: "http"; status: number }
+					| { kind: "error" }
+				>((resolve) => {
+					let connected = false
+					let settled = false
+					upstream = new WebSocket(
+						`${base}/${encodeURIComponent(registration.callId)}`,
+						{ headers },
+					)
+					upstream.once("open", () => {
+						connected = true
+						everConnected = true
+						rapidFailures = 0
+						localStatus(browser, {
+							type: SIDEBAND_CONNECTED_EVENT,
+							call_id: registration.callId,
+						})
+						for (const item of pending.splice(0)) {
+							upstream?.send(item.data, { binary: item.binary })
+						}
+					})
+					upstream.on("message", (data, binary) => {
+						if (browser.readyState === WebSocket.OPEN)
+							browser.send(data, { binary })
+						handleToolHandoff(data, binary)
+					})
+					upstream.once("unexpected-response", (_request, response) => {
+						settled = true
+						upstream?.terminate()
+						resolve({ kind: "http", status: response.statusCode ?? 0 })
+					})
+					upstream.once("error", () => {
+						if (!settled) {
+							settled = true
+							resolve({ kind: "error" })
+						}
+					})
+					upstream.once("close", (code, reason) => {
+						if (!settled) {
+							settled = true
+							resolve({
+								kind: "closed",
+								code,
+								reason: reason.toString(),
+								connected,
+							})
+						}
+					})
 				})
-				browser.close(1000, "Realtime session ended")
-				return
+				upstream = undefined
+				if (browserClosed) return
+				if (
+					outcome.kind === "http" &&
+					(outcome.status === 404 || outcome.status === 410)
+				) {
+					localStatus(browser, {
+						type: SIDEBAND_ERROR_EVENT,
+						message: `Realtime sideband session ended (${outcome.status}).`,
+					})
+					browser.close(1000, "Realtime session ended")
+					return
+				}
+				if (
+					outcome.kind === "closed" &&
+					outcome.connected &&
+					outcome.code === 1000
+				) {
+					browser.close(closeCode(outcome.code), outcome.reason)
+					return
+				}
+				rapidFailures += 1
+				if (!everConnected && rapidFailures >= INITIAL_CONNECT_ATTEMPTS) {
+					localStatus(browser, {
+						type: SIDEBAND_ERROR_EVENT,
+						message: "Realtime sideband connection attempts were exhausted.",
+					})
+					browser.close(1011, "Realtime sideband failed")
+					return
+				}
+				await delay(rapidFailures)
 			}
-			if (
-				outcome.kind === "closed" &&
-				outcome.connected &&
-				outcome.code === 1000
-			) {
-				browser.close(closeCode(outcome.code), outcome.reason)
-				return
-			}
-			rapidFailures += 1
-			if (!everConnected && rapidFailures >= INITIAL_CONNECT_ATTEMPTS) {
-				localStatus(browser, {
-					type: SIDEBAND_ERROR_EVENT,
-					message: "Realtime sideband connection attempts were exhausted.",
-				})
-				browser.close(1011, "Realtime sideband failed")
-				return
-			}
-			await delay(rapidFailures)
+		} finally {
+			await closeUpstream(true)
+			await closeBrowser(1000, "Realtime session ended")
+			this.activeRelays.delete(relay)
 		}
 	}
 
